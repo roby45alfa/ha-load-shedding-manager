@@ -1,0 +1,617 @@
+# HA Load Shedding Manager
+# Package Home Assistant: distacco carichi per priorità e riarmo controllato.
+#
+# PRIORITÀ:
+#   3 = dispositivo da scollegare per primo
+#   2 = intermedio
+#   1 = ultimo da scollegare
+#
+# PERSONALIZZARE PRIMA DELL'USO:
+#   - l'attributo sensore_totale in sensor.config_gestione_carichi
+#   - la lista dispositivi in sensor.config_gestione_carichi
+
+input_boolean:
+  carichi_attivo:
+    name: Gestione carichi attiva
+    icon: mdi:transmission-tower
+  carichi_in_esecuzione:
+    name: Gestione carichi in esecuzione
+    icon: mdi:progress-clock
+
+input_text:
+  carichi_staccati:
+    name: Carichi scollegati automaticamente
+    max: 255
+    icon: mdi:power-plug-off
+
+input_number:
+  carichi_soglia_w:
+    name: Soglia distacco carichi
+    min: 500
+    max: 10000
+    step: 100
+    unit_of_measurement: W
+    icon: mdi:flash-alert
+    initial: 3200
+
+  carichi_rientro_w:
+    name: Soglia rientro carichi
+    min: 100
+    max: 10000
+    step: 100
+    unit_of_measurement: W
+    icon: mdi:flash-check
+    initial: 2600
+
+  carichi_preallarme_sec:
+    name: Preallarme prima del distacco
+    min: 0
+    max: 300
+    step: 1
+    unit_of_measurement: s
+    icon: mdi:timer-alert
+    initial: 20
+
+  carichi_dopo_distacco_sec:
+    name: Attesa dopo ogni distacco
+    min: 1
+    max: 300
+    step: 1
+    unit_of_measurement: s
+    icon: mdi:timer-sand
+    initial: 45
+
+  carichi_cooldown_min:
+    name: Cooldown prima del riarmo
+    min: 0
+    max: 120
+    step: 1
+    unit_of_measurement: min
+    icon: mdi:snowflake-clock
+    initial: 5
+
+  carichi_min_presa_w:
+    name: Assorbimento minimo carico candidabile
+    min: 0
+    max: 3000
+    step: 10
+    unit_of_measurement: W
+    icon: mdi:power-socket-eu
+    initial: 200
+
+  carichi_riarmo_delay_sec:
+    name: Attesa tra i riarmi
+    min: 1
+    max: 300
+    step: 1
+    unit_of_measurement: s
+    icon: mdi:timer-play-outline
+    initial: 25
+
+timer:
+  carichi_preallarme:
+    name: Preallarme distacco carichi
+  carichi_cooldown:
+    name: Cooldown riarmo carichi
+  carichi_riarmo_step:
+    name: Countdown singolo riarmo
+
+template:
+  - sensor:
+      - name: Config gestione carichi
+        unique_id: config_gestione_carichi
+        state: "ok"
+        attributes:
+          # Sostituire con il sensore reale della potenza totale della casa.
+          sensore_totale: sensor.potenza_totale_casa
+
+          # Per aggiungere un carico, aggiungere solo un elemento a questa lista.
+          # priorita: 3 si stacca prima di 2; 2 si stacca prima di 1.
+          # riarmo: false per carichi che non devono mai riaccendersi da soli.
+          dispositivi: >
+            {{
+              [
+                {
+                  'nome': 'Asciugatrice',
+                  'switch': 'switch.asciugatrice',
+                  'potenza': 'sensor.asciugatrice_potenza',
+                  'priorita': 3,
+                  'riarmo': true
+                },
+                {
+                  'nome': 'Lavastoviglie',
+                  'switch': 'switch.lavastoviglie',
+                  'potenza': 'sensor.lavastoviglie_potenza',
+                  'priorita': 3,
+                  'riarmo': true
+                },
+                {
+                  'nome': 'Lavatrice',
+                  'switch': 'switch.lavatrice',
+                  'potenza': 'sensor.lavatrice_potenza',
+                  'priorita': 2,
+                  'riarmo': true
+                },
+                {
+                  'nome': 'Forno',
+                  'switch': 'switch.forno',
+                  'potenza': 'sensor.forno_potenza',
+                  'priorita': 1,
+                  'riarmo': false
+                }
+              ]
+            }}
+
+  - binary_sensor:
+      - name: Carichi sopra soglia stabile
+        unique_id: carichi_sopra_soglia_stabile
+        icon: mdi:flash-alert
+        state: >
+          {% set sensore = state_attr('sensor.config_gestione_carichi', 'sensore_totale') %}
+          {{
+            sensore not in [none, '']
+            and states(sensore) not in ['unknown', 'unavailable', 'none', '']
+            and states(sensore) | float(0) > states('input_number.carichi_soglia_w') | float(3200)
+          }}
+        delay_on:
+          seconds: 5
+
+      - name: Carichi sotto rientro stabile
+        unique_id: carichi_sotto_rientro_stabile
+        icon: mdi:flash-check
+        state: >
+          {% set sensore = state_attr('sensor.config_gestione_carichi', 'sensore_totale') %}
+          {% set lista = states('input_text.carichi_staccati') %}
+          {{
+            sensore not in [none, '']
+            and lista not in ['unknown', 'unavailable', 'none', '']
+            and states(sensore) not in ['unknown', 'unavailable', 'none', '']
+            and states(sensore) | float(999999) < states('input_number.carichi_rientro_w') | float(2600)
+          }}
+        delay_on:
+          seconds: 60
+
+automation:
+  - alias: Gestione carichi - Distacco automatico
+    id: gestione_carichi_distacco_automatico
+    description: Distacco progressivo per priorità e potenza assorbita
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.carichi_sopra_soglia_stabile
+        to: "on"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.carichi_attivo
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.carichi_in_esecuzione
+        state: "off"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: timer.carichi_cooldown
+            state: "active"
+    variables:
+      dispositivi: "{{ state_attr('sensor.config_gestione_carichi', 'dispositivi') or [] }}"
+      sensore_totale: "{{ state_attr('sensor.config_gestione_carichi', 'sensore_totale') }}"
+      soglia_w: "{{ states('input_number.carichi_soglia_w') | float(3200) }}"
+      rientro_w: "{{ states('input_number.carichi_rientro_w') | float(2600) }}"
+      t_pre: "{{ states('input_number.carichi_preallarme_sec') | int(20) }}"
+      t_off: "{{ states('input_number.carichi_dopo_distacco_sec') | int(45) }}"
+      min_presa: "{{ states('input_number.carichi_min_presa_w') | float(200) }}"
+      cooldown_sec: "{{ (states('input_number.carichi_cooldown_min') | int(5)) * 60 }}"
+    actions:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.carichi_in_esecuzione
+
+      - if:
+          - condition: template
+            value_template: >
+              {{
+                dispositivi | count == 0
+                or sensore_totale in [none, '']
+                or states(sensore_totale) in ['unknown', 'unavailable', 'none', '']
+              }}
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: gestione_carichi_errore
+              title: "Gestione carichi bloccata"
+              message: "Configurazione assente oppure sensore di potenza totale non disponibile. Nessun distacco eseguito."
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.carichi_in_esecuzione
+          - stop: "Configurazione o sensore generale non disponibile"
+
+      - variables:
+          totale_pre: "{{ states(sensore_totale) | float(999999) }}"
+          candidati_pre: >
+            {% set ns = namespace(out=[]) %}
+            {% for d in dispositivi %}
+              {% set w = states(d['potenza']) | float(0) %}
+              {% if is_state(d['switch'], 'on') and w >= min_presa %}
+                {% set ns.out = ns.out + [dict(nome=d['nome'], sw=d['switch'], w=w, priorita=d.get('priorita', 1) | int, riarmo=d.get('riarmo', false))] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+          target_pre: >
+            {% if candidati_pre | count > 0 %}
+              {% set livello = candidati_pre | map(attribute='priorita') | max %}
+              {% set gruppo = candidati_pre | selectattr('priorita', 'equalto', livello) | list %}
+              {{ (gruppo | sort(attribute='w') | list) | last }}
+            {% else %}
+              {{ dict(nome='Nessuno', sw='', w=0, priorita=0, riarmo=false) }}
+            {% endif %}
+
+      - if:
+          - condition: template
+            value_template: "{{ candidati_pre | count == 0 }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: gestione_carichi_nessun_candidato
+              title: "Gestione carichi - nessun carico staccabile"
+              message: >
+                Il consumo totale è {{ totale_pre | round(0) }} W, ma nessun dispositivo configurato
+                risulta acceso con almeno {{ min_presa | round(0) }} W di assorbimento.
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.carichi_in_esecuzione
+          - stop: "Nessun dispositivo staccabile"
+
+      - action: timer.start
+        target:
+          entity_id: timer.carichi_preallarme
+        data:
+          duration:
+            seconds: "{{ t_pre }}"
+
+      - action: persistent_notification.create
+        data:
+          notification_id: gestione_carichi_preallarme
+          title: "⚡ Preallarme gestione carichi"
+          message: >
+            Totale casa: {{ totale_pre | round(0) }} W. Se il consumo non rientra entro
+            {{ t_pre }} secondi, il primo distacco previsto è {{ target_pre['nome'] }}
+            (priorità {{ target_pre['priorita'] }}, {{ target_pre['w'] | round(0) }} W).
+
+      - delay:
+          seconds: "{{ t_pre }}"
+
+      - action: timer.cancel
+        target:
+          entity_id: timer.carichi_preallarme
+
+      - if:
+          - condition: template
+            value_template: >
+              {{
+                states(sensore_totale) not in ['unknown', 'unavailable', 'none', '']
+                and states(sensore_totale) | float(999999) < soglia_w
+              }}
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: gestione_carichi_rientrato
+              title: "✅ Consumo rientrato"
+              message: "Il consumo è rientrato sotto la soglia durante il preallarme. Nessun distacco eseguito."
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.carichi_in_esecuzione
+          - stop: "Consumo rientrato durante il preallarme"
+
+      - repeat:
+          while:
+            - condition: template
+              value_template: >
+                {{
+                  states(sensore_totale) not in ['unknown', 'unavailable', 'none', '']
+                  and states(sensore_totale) | float(999999) > rientro_w
+                }}
+          sequence:
+            - variables:
+                totale_prima: "{{ states(sensore_totale) | float(999999) }}"
+                candidati: >
+                  {% set ns = namespace(out=[]) %}
+                  {% for d in dispositivi %}
+                    {% set w = states(d['potenza']) | float(0) %}
+                    {% if is_state(d['switch'], 'on') and w >= min_presa %}
+                      {% set ns.out = ns.out + [dict(nome=d['nome'], sw=d['switch'], w=w, priorita=d.get('priorita', 1) | int, riarmo=d.get('riarmo', false))] %}
+                    {% endif %}
+                  {% endfor %}
+                  {{ ns.out }}
+                target: >
+                  {% if candidati | count > 0 %}
+                    {% set livello = candidati | map(attribute='priorita') | max %}
+                    {% set gruppo = candidati | selectattr('priorita', 'equalto', livello) | list %}
+                    {{ (gruppo | sort(attribute='w') | list) | last }}
+                  {% else %}
+                    {{ dict(nome='Nessuno', sw='', w=0, priorita=0, riarmo=false) }}
+                  {% endif %}
+
+            - if:
+                - condition: template
+                  value_template: "{{ candidati | count == 0 }}"
+              then:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: gestione_carichi_incompleto
+                    title: "⛔ Distacco incompleto"
+                    message: "Il consumo è ancora {{ totale_prima | round(0) }} W, ma non restano carichi scollegabili."
+                - action: input_boolean.turn_off
+                  target:
+                    entity_id: input_boolean.carichi_in_esecuzione
+                - stop: "Nessun altro carico scollegabile"
+
+            - action: switch.turn_off
+              target:
+                entity_id: "{{ target['sw'] }}"
+
+            - delay:
+                seconds: 2
+
+            - if:
+                - condition: template
+                  value_template: "{{ not is_state(target['sw'], 'off') }}"
+              then:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: gestione_carichi_errore_distacco
+                    title: "⛔ Errore distacco"
+                    message: "Il dispositivo {{ target['nome'] }} non risulta spento. Verifica manualmente."
+                - action: input_boolean.turn_off
+                  target:
+                    entity_id: input_boolean.carichi_in_esecuzione
+                - stop: "Dispositivo non scollegato"
+
+            - action: input_text.set_value
+              target:
+                entity_id: input_text.carichi_staccati
+              data:
+                value: >
+                  {% set precedente = states('input_text.carichi_staccati') %}
+                  {% set lista = [] if precedente in ['unknown', 'unavailable', 'none', ''] else precedente.split(',') | map('trim') | reject('equalto', '') | list %}
+                  {{ lista | join(',') if target['sw'] in lista else (lista + [target['sw']]) | join(',') }}
+
+            - action: persistent_notification.create
+              data:
+                notification_id: gestione_carichi_ultimo_distacco
+                title: "🔌 Distacco effettuato"
+                message: >
+                  Spento {{ target['nome'] }}: priorità {{ target['priorita'] }},
+                  assorbimento {{ target['w'] | round(0) }} W.
+                  Consumo prima del distacco: {{ totale_prima | round(0) }} W.
+                  {% if not target['riarmo'] %}Il dispositivo richiede riarmo manuale.{% endif %}
+
+            - delay:
+                seconds: "{{ t_off }}"
+
+      - if:
+          - condition: template
+            value_template: "{{ states(sensore_totale) in ['unknown', 'unavailable', 'none', ''] }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: gestione_carichi_sensore_perso
+              title: "Gestione carichi interrotta"
+              message: "Il sensore della potenza totale non è più disponibile. Verificare manualmente i carichi scollegati."
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.carichi_in_esecuzione
+          - stop: "Sensore generale non disponibile durante il ciclo"
+
+      - action: timer.start
+        target:
+          entity_id: timer.carichi_cooldown
+        data:
+          duration:
+            seconds: "{{ cooldown_sec }}"
+
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.carichi_in_esecuzione
+
+      - action: persistent_notification.create
+        data:
+          notification_id: gestione_carichi_distacco_concluso
+          title: "✅ Distacco concluso"
+          message: "Il consumo è sceso sotto la soglia di rientro. Il riarmo automatico sarà valutato dopo il cooldown."
+
+  - alias: Gestione carichi - Riarmo automatico
+    id: gestione_carichi_riarmo_automatico
+    description: Riarmo graduale dei dispositivi autorizzati, in ordine inverso al distacco
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.carichi_sotto_rientro_stabile
+        to: "on"
+      - trigger: state
+        entity_id: timer.carichi_cooldown
+        from: "active"
+        to: "idle"
+    variables:
+      dispositivi: "{{ state_attr('sensor.config_gestione_carichi', 'dispositivi') or [] }}"
+      sensore_totale: "{{ state_attr('sensor.config_gestione_carichi', 'sensore_totale') }}"
+      soglia_w: "{{ states('input_number.carichi_soglia_w') | float(3200) }}"
+      rientro_w: "{{ states('input_number.carichi_rientro_w') | float(2600) }}"
+      riarmo_delay: "{{ states('input_number.carichi_riarmo_delay_sec') | int(25) }}"
+      staccati_salvati: >
+        {% set valore = states('input_text.carichi_staccati') %}
+        {{ [] if valore in ['unknown', 'unavailable', 'none', ''] else valore.split(',') | map('trim') | reject('equalto', '') | list }}
+      riarmabili: >
+        {% set ns = namespace(out=[]) %}
+        {% for sw_salvato in staccati_salvati | reverse %}
+          {% for d in dispositivi %}
+            {% if d['switch'] == sw_salvato and d.get('riarmo', false) %}
+              {% set ns.out = ns.out + [d] %}
+            {% endif %}
+          {% endfor %}
+        {% endfor %}
+        {{ ns.out }}
+    conditions:
+      - condition: state
+        entity_id: input_boolean.carichi_attivo
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.carichi_in_esecuzione
+        state: "off"
+      - condition: state
+        entity_id: binary_sensor.carichi_sotto_rientro_stabile
+        state: "on"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: timer.carichi_cooldown
+            state: "active"
+      - condition: template
+        value_template: "{{ riarmabili | count > 0 }}"
+      - condition: template
+        value_template: "{{ states(sensore_totale) not in ['unknown', 'unavailable', 'none', ''] }}"
+    actions:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.carichi_in_esecuzione
+
+      - action: persistent_notification.create
+        data:
+          notification_id: gestione_carichi_riarmo
+          title: "🟢 Riarmo automatico avviato"
+          message: "Il consumo è stabilmente basso. Riarmo graduale dei dispositivi autorizzati."
+
+      - repeat:
+          for_each: "{{ riarmabili }}"
+          sequence:
+            - variables:
+                nome_carico: "{{ repeat.item['nome'] }}"
+                switch_carico: "{{ repeat.item['switch'] }}"
+
+            - if:
+                - condition: template
+                  value_template: "{{ is_state(switch_carico, 'on') }}"
+              then:
+                - action: input_text.set_value
+                  target:
+                    entity_id: input_text.carichi_staccati
+                  data:
+                    value: >
+                      {% set lista = states('input_text.carichi_staccati').split(',') | map('trim') | reject('equalto', '') | list %}
+                      {{ lista | reject('equalto', switch_carico) | list | join(',') }}
+              else:
+                - if:
+                    - condition: template
+                      value_template: >
+                        {{
+                          states(sensore_totale) not in ['unknown', 'unavailable', 'none', '']
+                          and states(sensore_totale) | float(999999) < rientro_w
+                        }}
+                  then:
+                    - action: timer.start
+                      target:
+                        entity_id: timer.carichi_riarmo_step
+                      data:
+                        duration:
+                          seconds: "{{ riarmo_delay }}"
+
+                    - delay:
+                        seconds: "{{ riarmo_delay }}"
+
+                    - if:
+                        - condition: template
+                          value_template: >
+                            {{
+                              states(sensore_totale) not in ['unknown', 'unavailable', 'none', '']
+                              and states(sensore_totale) | float(999999) < rientro_w
+                            }}
+                      then:
+                        - action: switch.turn_on
+                          target:
+                            entity_id: "{{ switch_carico }}"
+
+                        - action: timer.cancel
+                          target:
+                            entity_id: timer.carichi_riarmo_step
+
+                        - delay:
+                            seconds: 5
+
+                        - if:
+                            - condition: template
+                              value_template: >
+                                {{
+                                  is_state(switch_carico, 'on')
+                                  and states(sensore_totale) not in ['unknown', 'unavailable', 'none', '']
+                                  and states(sensore_totale) | float(999999) < soglia_w
+                                }}
+                          then:
+                            - action: input_text.set_value
+                              target:
+                                entity_id: input_text.carichi_staccati
+                              data:
+                                value: >
+                                  {% set lista = states('input_text.carichi_staccati').split(',') | map('trim') | reject('equalto', '') | list %}
+                                  {{ lista | reject('equalto', switch_carico) | list | join(',') }}
+
+                            - action: persistent_notification.create
+                              data:
+                                notification_id: gestione_carichi_ultimo_riarmo
+                                title: "✅ Carico riarmato"
+                                message: "Riacceso {{ nome_carico }}. Totale attuale: {{ states(sensore_totale) | float(0) | round(0) }} W."
+                          else:
+                            - action: switch.turn_off
+                              target:
+                                entity_id: "{{ switch_carico }}"
+                            - action: input_boolean.turn_off
+                              target:
+                                entity_id: input_boolean.carichi_in_esecuzione
+                            - action: persistent_notification.create
+                              data:
+                                notification_id: gestione_carichi_riarmo_fallito
+                                title: "⛔ Riarmo annullato"
+                                message: "{{ nome_carico }} è stato nuovamente spento: riarmo non sicuro oppure comando non riuscito."
+                            - stop: "Riarmo non sicuro"
+                      else:
+                        - action: timer.cancel
+                          target:
+                            entity_id: timer.carichi_riarmo_step
+                        - action: input_boolean.turn_off
+                          target:
+                            entity_id: input_boolean.carichi_in_esecuzione
+                        - stop: "Consumo risalito durante il countdown"
+                  else:
+                    - action: input_boolean.turn_off
+                      target:
+                        entity_id: input_boolean.carichi_in_esecuzione
+                    - stop: "Margine insufficiente per il riarmo"
+
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.carichi_in_esecuzione
+
+      - variables:
+          ancora_spenti: >
+            {% set valore = states('input_text.carichi_staccati') %}
+            {{ [] if valore in ['unknown', 'unavailable', 'none', ''] else valore.split(',') | map('trim') | reject('equalto', '') | list }}
+          manuali_rimasti: >
+            {% set ns = namespace(nomi=[]) %}
+            {% for sw in ancora_spenti %}
+              {% for d in dispositivi %}
+                {% if d['switch'] == sw and not d.get('riarmo', false) %}
+                  {% set ns.nomi = ns.nomi + [d['nome']] %}
+                {% endif %}
+              {% endfor %}
+            {% endfor %}
+            {{ ns.nomi }}
+
+      - action: persistent_notification.create
+        data:
+          notification_id: gestione_carichi_riarmo_completato
+          title: "✅ Riarmo automatico completato"
+          message: >
+            I dispositivi autorizzati sono stati riarmati.
+            {% if manuali_rimasti | count > 0 %}
+            Restano spenti per riarmo manuale: {{ manuali_rimasti | join(', ') }}.
+            {% endif %}
